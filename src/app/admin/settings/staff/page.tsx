@@ -13,7 +13,6 @@ import {
   Pencil,
 } from "lucide-react";
 import { apiFetch } from "@/lib/api-client";
-import { useAuth } from "@/context/AuthContext"; // adjust import path if needed
 
 type StaffRole =
   | "SUPER_ADMIN"
@@ -81,7 +80,11 @@ const INDIAN_STATES = [
 ];
 
 export default function StaffManagementPage() {
-  const { user: currentUser } = useAuth();
+  const [currentUser] = useState<{
+    id?: string;
+    role?: string;
+    email?: string;
+  } | null>(() => getCurrentAdminUser());
   const [staff, setStaff] = useState<StaffMember[]>([]);
   const [loading, setLoading] = useState(true);
   const [banner, setBanner] = useState<{
@@ -108,6 +111,22 @@ export default function StaffManagementPage() {
 
   // Grant/Revoke Loading State
   const [togglingId, setTogglingId] = useState<string | null>(null);
+
+  function getCurrentAdminUser(): {
+    id?: string;
+    role?: string;
+    email?: string;
+  } | null {
+    if (typeof window === "undefined") return null;
+    try {
+      const raw = localStorage.getItem("user");
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === "object" ? parsed : null;
+    } catch {
+      return null;
+    }
+  }
 
   const loadStaff = async () => {
     setLoading(true);
