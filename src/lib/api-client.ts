@@ -144,6 +144,29 @@ export async function apiFetch<T>(
         clearAuthSession();
       }
     }
+
+    if (res.status === 401) {
+      const cloned = res.clone();
+      try {
+        const errPayload = await cloned.json();
+        const errCode = errPayload?.error?.code ?? errPayload?.code;
+        if (errCode === 'ACCOUNT_REVOKED') {
+          clearAuthSession();
+          if (typeof window !== 'undefined') {
+            window.location.href = '/login?reason=revoked';
+          }
+          throw new ApiClientError(
+            errPayload?.error?.message || 'Your staff account access has been revoked.',
+            401,
+            'ACCOUNT_REVOKED'
+          );
+        }
+      } catch (e) {
+        if (e instanceof ApiClientError && e.code === 'ACCOUNT_REVOKED') {
+          throw e;
+        }
+      }
+    }
   } finally {
     clearTimeout(timeoutId);
   }
