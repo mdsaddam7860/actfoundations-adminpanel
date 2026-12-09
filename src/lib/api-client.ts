@@ -59,28 +59,26 @@ async function refreshAccessToken(): Promise<string | null> {
   if (refreshPromise) return refreshPromise;
 
   refreshPromise = (async () => {
-    const { refreshToken } = getStoredTokens();
-    if (!refreshToken) return null;
-
     try {
-      const res = await fetch(`${API_BASE}/auth/staff/refresh`, {
+      const refreshToken =
+        typeof window !== 'undefined' ? localStorage.getItem('refreshToken') : null;
+      if (!refreshToken) return null;
+
+      const res = await fetch(`${API_BASE}/auth/refresh`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
         body: JSON.stringify({ refreshToken }),
       });
-      if (!res.ok) {
-        clearAuthSession();
-        return null;
-      }
-      const json = await res.json();
-      const newAccess = json.data?.accessToken;
-      const newRefresh = json.data?.refreshToken;
-      if (newAccess && newRefresh) {
-        localStorage.setItem(ACCESS_KEY, newAccess);
-        localStorage.setItem(REFRESH_KEY, newRefresh);
-        return newAccess;
-      }
-      return null;
+
+      if (!res.ok) return null;
+
+      const data = await res.json();
+      const nextAccess = data?.accessToken ?? data?.data?.accessToken;
+      if (typeof nextAccess !== 'string' || !nextAccess) return null;
+
+      localStorage.setItem('accessToken', nextAccess);
+      return nextAccess;
     } catch {
       return null;
     } finally {
@@ -90,6 +88,20 @@ async function refreshAccessToken(): Promise<string | null> {
 
   return refreshPromise;
 }
+
+const AUTH_EXEMPT_PATHS = ['/auth/login', '/auth/register', '/auth/refresh'];
+
+function isAuthExempt(path: string): boolean {
+  return AUTH_EXEMPT_PATHS.some((p) => path.startsWith(p));
+}
+
+// function clearAuthSession(): void {
+//   if (typeof window === 'undefined') return;
+//   localStorage.removeItem('accessToken');
+//   localStorage.removeItem('refreshToken');
+//   localStorage.removeItem('user');
+//   window.dispatchEvent(new Event('auth:expired'));
+// }
 
 export async function apiFetch<T>(
   path: string,
@@ -101,25 +113,46 @@ export async function apiFetch<T>(
   if (!options.isMultipart && !headers.has('Content-Type')) {
     headers.set('Content-Type', 'application/json');
   }
-  if (accessToken) {
+  if (API_BASE.includes('ngrok') && !headers.has('ngrok-skip-browser-warning')) {
+    headers.set('ngrok-skip-browser-warning', 'true');
+  }
+  if (accessToken && !headers.has('Authorization')) {
     headers.set('Authorization', `Bearer ${accessToken}`);
   }
 
-  let res = await fetch(`${API_BASE}${path}`, {
-    ...options,
-    headers,
-  });
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), 8000);
 
-  if (res.status === 401 && accessToken) {
-    const newToken = await refreshAccessToken();
-    if (newToken) {
-      headers.set('Authorization', `Bearer ${newToken}`);
-      res = await fetch(`${API_BASE}${path}`, {
-        ...options,
-        headers,
-      });
+  let res: Response;
+  try {
+    res = await fetch(`${API_BASE}${path}`, {
+      ...options,
+      headers,
+      signal: options.signal ?? controller.signal,
+    });
+
+    if (res.status === 401 && !isAuthExempt(path)) {
+      const newToken = await refreshAccessToken();
+      if (newToken) {
+        headers.set('Authorization', `Bearer ${newToken}`);
+        res = await fetch(`${API_BASE}${path}`, {
+          ...options,
+          headers,
+          signal: options.signal ?? controller.signal,
+        });
+      } else {
+        clearAuthSession();
+      }
     }
+  } finally {
+    clearTimeout(timeoutId);
   }
+
+  if (res.status === 401 && !isAuthExempt(path)) {
+    clearAuthSession();
+  }
+
+
 
   const contentType = res.headers.get('content-type') || '';
   if (contentType.includes('text/csv')) {
@@ -127,15 +160,37 @@ export async function apiFetch<T>(
     return (await res.text()) as unknown as T;
   }
 
-  const payload = await res.json();
-  if (!res.ok || payload.success === false) {
-    const errObj = (payload?.error || {}) as ApiErrorPayload;
-    throw new ApiClientError(
-      errObj.message || `API Error (${res.status})`,
-      res.status,
-      errObj.code
-    );
+  const rawText = await res.text();
+  let payload: Record<string, unknown> = {};
+  if (rawText) {
+    try {
+      payload = JSON.parse(rawText) as Record<string, unknown>;
+    } catch {
+      if (!res.ok) {
+        throw new ApiClientError(rawText || `API Error (${res.status})`, res.status);
+      }
+      return rawText as unknown as T;
+    }
   }
 
-  return payload.data as T;
+  const hasExplicitFailure = payload.success === false;
+  if (!res.ok || hasExplicitFailure) {
+    const errObj =
+      payload?.error && typeof payload.error === 'object'
+        ? (payload.error as ApiErrorPayload)
+        : undefined;
+    const message =
+      errObj?.message ||
+      (typeof payload?.error === 'string' ? payload.error : undefined) ||
+      (typeof payload?.message === 'string' ? payload.message : undefined) ||
+      `API Error (${res.status})`;
+
+    throw new ApiClientError(message, res.status, errObj?.code);
+  }
+
+  if ('data' in payload && payload.data !== undefined) {
+    return payload.data as T;
+  }
+
+  return payload as unknown as T;
 }

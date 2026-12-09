@@ -16,8 +16,65 @@ import { FundTagDTO } from "@/types/api";
 import { apiFetch } from "@/lib/api-client";
 import { DEMO_FUND_TAGS } from "@/lib/demo-data";
 
+function normalizeTags(input: unknown): FundTagDTO[] {
+  const rawList = Array.isArray(input)
+    ? input
+    : input && typeof input === "object"
+    ? (input as { fundTags?: unknown; data?: unknown }).fundTags ??
+      (input as { fundTags?: unknown; data?: unknown }).data
+    : [];
+
+  if (!Array.isArray(rawList)) return [];
+
+  return rawList.filter(
+    (item): item is FundTagDTO =>
+      Boolean(item) &&
+      typeof item === "object" &&
+      typeof (item as FundTagDTO).id === "string" &&
+      typeof (item as FundTagDTO).code === "string"
+  );
+}
+
+function extractSingleTag(res: unknown, fallback: FundTagDTO): FundTagDTO {
+  if (res && typeof res === "object") {
+    const record = res as { fundTag?: FundTagDTO; data?: FundTagDTO };
+    const candidate =
+      record.fundTag &&
+      typeof record.fundTag === "object" &&
+      typeof record.fundTag.id === "string"
+        ? record.fundTag
+        : record.data &&
+          typeof record.data === "object" &&
+          typeof record.data.id === "string"
+        ? record.data
+        : (res as FundTagDTO);
+
+    if (candidate && typeof candidate.id === "string") {
+      return {
+        ...fallback,
+        ...candidate,
+        isActive:
+          typeof candidate.isActive === "boolean"
+            ? candidate.isActive
+            : fallback.isActive,
+        showInNav:
+          typeof candidate.showInNav === "boolean"
+            ? candidate.showInNav
+            : fallback.showInNav,
+        sortOrder:
+          typeof candidate.sortOrder === "number"
+            ? candidate.sortOrder
+            : fallback.sortOrder,
+      };
+    }
+  }
+  return fallback;
+}
+
 export default function FundTagsManagerPage() {
-  const [tags, setTags] = useState<FundTagDTO[]>(DEMO_FUND_TAGS);
+  const [tags, setTags] = useState<FundTagDTO[]>(() =>
+    normalizeTags(DEMO_FUND_TAGS)
+  );
   const [modalOpen, setModalOpen] = useState(false);
   const [editing, setEditing] = useState<FundTagDTO | null>(null);
   const [saving, setSaving] = useState(false);
@@ -39,27 +96,38 @@ export default function FundTagsManagerPage() {
     useState("FCRA-GEN-01");
   const [badgeColor, setBadgeColor] = useState("#14532D");
   const [isActive, setIsActive] = useState(true);
-  // Add state + fetch alongside your existing causes useEffect:
-  const [fundTags, setFundTags] = useState<FundTagDTO[]>(DEMO_FUND_TAGS);
 
   useEffect(() => {
-    apiFetch<FundTagDTO[]>("/fund-tags")
+    apiFetch<unknown>("/fund-tags?includeInactive=true")
       .then((res) => {
-        if (Array.isArray(res) && res.length > 0) setFundTags(res);
+        console.log("raw /fund-tags response:", res);
+        const cleaned = normalizeTags(res);
+        console.log(
+          "normalized count:",
+          cleaned.length,
+          cleaned.map((t) => t.code)
+        );
+        if (cleaned.length > 0) {
+          setTags(cleaned);
+        }
       })
-      .catch(() => {});
+      .catch((err) => {
+        console.error("failed loading /fund-tags:", err);
+      });
   }, []);
 
-  useEffect(() => {
-    apiFetch<FundTagDTO[]>("/fund-tags?includeInactive=true")
-      .then((res) => {
-        if (Array.isArray(res) && res.length > 0) setTags(res);
-      })
-      .catch(() => {});
-  }, []);
-
-  const sortedTags = [...tags].sort((a, b) => a.sortOrder - b.sortOrder);
-  const navPreviewTags = sortedTags.filter((t) => t.isActive && t.showInNav);
+  const safeTags = normalizeTags(tags);
+  console.log(
+    "fund-tags render count:",
+    tags.length,
+    tags.map((t) => t?.code)
+  );
+  const sortedTags = [...safeTags].sort(
+    (a, b) => (a.sortOrder ?? 0) - (b.sortOrder ?? 0)
+  );
+  const navPreviewTags = sortedTags.filter(
+    (t) => Boolean(t.isActive) && Boolean(t.showInNav)
+  );
 
   const openCreate = () => {
     setEditing(null);
@@ -69,7 +137,7 @@ export default function FundTagsManagerPage() {
     setDescription("");
     setShowInNav(false);
     setNavHref("");
-    setSortOrder(tags.length + 1);
+    setSortOrder(safeTags.length + 1);
     setIsZakatRingFenced(false);
     setRequiresRitualProof(false);
     setDefaultFcraPurposeCode("FCRA-GEN-01");
@@ -84,14 +152,14 @@ export default function FundTagsManagerPage() {
     setSlug(tag.slug);
     setLabel(tag.label);
     setDescription(tag.description || "");
-    setShowInNav(tag.showInNav);
+    setShowInNav(Boolean(tag.showInNav));
     setNavHref(tag.navHref || "");
-    setSortOrder(tag.sortOrder);
-    setIsZakatRingFenced(tag.isZakatRingFenced);
-    setRequiresRitualProof(tag.requiresRitualProof);
+    setSortOrder(tag.sortOrder ?? 0);
+    setIsZakatRingFenced(Boolean(tag.isZakatRingFenced));
+    setRequiresRitualProof(Boolean(tag.requiresRitualProof));
     setDefaultFcraPurposeCode(tag.defaultFcraPurposeCode || "");
     setBadgeColor(tag.badgeColor || "#14532D");
-    setIsActive(tag.isActive);
+    setIsActive(tag.isActive !== false);
     setModalOpen(true);
   };
 
@@ -100,94 +168,128 @@ export default function FundTagsManagerPage() {
     setSaving(true);
     setBanner(null);
 
-    const payload = {
-      code: code
-        .trim()
-        .toUpperCase()
-        .replace(/[^A-Z0-9_]/g, "_"),
-      slug: slug
-        .trim()
-        .toLowerCase()
-        .replace(/[^a-z0-9-]/g, "-"),
+    const normalizedCode = code
+      .trim()
+      .toUpperCase()
+      .replace(/[^A-Z0-9_]/g, "_");
+    const normalizedSlug = slug
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9-]/g, "-");
+
+    const payload: Record<string, unknown> = {
+      slug: normalizedSlug,
       label: label.trim(),
       description: description.trim() || null,
-      showInNav,
+      showInNav: Boolean(showInNav),
       navHref: navHref.trim() || null,
-      sortOrder: Number(sortOrder) || 0,
-      isZakatRingFenced,
-      requiresRitualProof,
+      sortOrder: Number.isFinite(Number(sortOrder)) ? Number(sortOrder) : 0,
+      isZakatRingFenced: Boolean(isZakatRingFenced),
+      requiresRitualProof: Boolean(requiresRitualProof),
       defaultFcraPurposeCode: defaultFcraPurposeCode.trim() || null,
-      badgeColor,
-      isActive,
+      badgeColor: badgeColor || "#14532D",
+      isActive: Boolean(isActive),
     };
+
+    // Only include `code` when creating or when editing a non-system-locked tag
+    if (!editing || !editing.isSystemLocked) {
+      payload.code = normalizedCode;
+    }
 
     try {
       if (editing) {
-        const updated = await apiFetch<FundTagDTO>(
-          `/admin/fund-tags/${editing.id}`,
-          {
-            method: "PATCH",
-            body: JSON.stringify(payload),
-          }
-        );
-        setTags((prev) => prev.map((t) => (t.id === editing.id ? updated : t)));
-      } else {
-        const created = await apiFetch<FundTagDTO>("/admin/fund-tags", {
-          method: "POST",
+        const res = await apiFetch<unknown>(`/admin/fund-tags/${editing.id}`, {
+          method: "PATCH",
           body: JSON.stringify(payload),
         });
-        setTags((prev) => [...prev, created]);
+        const optimistic: FundTagDTO = {
+          ...editing,
+          ...(payload as Partial<FundTagDTO>),
+          code: editing.isSystemLocked ? editing.code : normalizedCode,
+        };
+        const updated = extractSingleTag(res, optimistic);
+        setTags((prev) =>
+          normalizeTags(prev).map((t) => (t.id === editing.id ? updated : t))
+        );
+      } else {
+        const res = await apiFetch<unknown>("/admin/fund-tags", {
+          method: "POST",
+          body: JSON.stringify({ ...payload, code: normalizedCode }),
+        });
+        const optimistic: FundTagDTO = {
+          id: `ft_${Date.now()}`,
+          code: normalizedCode,
+          slug: normalizedSlug,
+          label: label.trim(),
+          description: description.trim() || null,
+          showInNav: Boolean(showInNav),
+          navHref: navHref.trim() || null,
+          sortOrder: Number(sortOrder) || 0,
+          isZakatRingFenced: Boolean(isZakatRingFenced),
+          requiresRitualProof: Boolean(requiresRitualProof),
+          defaultFcraPurposeCode: defaultFcraPurposeCode.trim() || null,
+          badgeColor: badgeColor || "#14532D",
+          isSystemLocked: false,
+          isActive: Boolean(isActive),
+        };
+        const created = extractSingleTag(res, optimistic);
+        setTags((prev) => [...normalizeTags(prev), created]);
       }
+
       setBanner({ type: "ok", text: `Saved fund tag "${payload.label}".` });
       setModalOpen(false);
-    } catch {
-      const localRecord: FundTagDTO = {
-        ...payload,
-        id: editing?.id || `ft_${Date.now()}`,
-        isSystemLocked: editing?.isSystemLocked ?? false,
-      };
-      setTags((prev) =>
-        editing
-          ? prev.map((t) => (t.id === editing.id ? localRecord : t))
-          : [...prev, localRecord]
-      );
-      setBanner({
-        type: "ok",
-        text: `Updated "${payload.label}" locally (API offline fallback).`,
-      });
-      setModalOpen(false);
+    } catch (err: unknown) {
+      const msg =
+        err instanceof Error ? err.message : "Failed to save fund tag";
+      setBanner({ type: "err", text: msg });
     } finally {
       setSaving(false);
     }
   };
 
   const handleToggleNav = async (tag: FundTagDTO) => {
+    if (!tag?.id) return;
     const nextVal = !tag.showInNav;
+    const optimistic: FundTagDTO = { ...tag, showInNav: nextVal };
+
     setTags((prev) =>
-      prev.map((t) => (t.id === tag.id ? { ...t, showInNav: nextVal } : t))
+      normalizeTags(prev).map((t) => (t.id === tag.id ? optimistic : t))
     );
+
     try {
-      await apiFetch(`/admin/fund-tags/${tag.id}`, {
+      const res = await apiFetch<unknown>(`/admin/fund-tags/${tag.id}`, {
         method: "PATCH",
         body: JSON.stringify({ showInNav: nextVal }),
       });
-    } catch {
-      // Keep optimistic update in offline mode
+      const updated = extractSingleTag(res, optimistic);
+      setTags((prev) =>
+        normalizeTags(prev).map((t) => (t.id === tag.id ? updated : t))
+      );
+    } catch (err: unknown) {
+      const msg =
+        err instanceof Error
+          ? err.message
+          : "Failed to update navbar visibility";
+      setTags((prev) =>
+        normalizeTags(prev).map((t) => (t.id === tag.id ? tag : t))
+      );
+      setBanner({ type: "err", text: msg });
     }
   };
 
   const handleDelete = async (tag: FundTagDTO) => {
-    if (tag.isSystemLocked) return;
+    if (!tag?.id || tag.isSystemLocked) return;
     if (!confirm(`Delete or disable fund tag "${tag.label}" (${tag.code})?`))
       return;
 
     try {
       await apiFetch(`/admin/fund-tags/${tag.id}`, { method: "DELETE" });
-      setTags((prev) => prev.filter((t) => t.id !== tag.id));
-      setBanner({ type: "ok", text: `Deleted fund tag "${tag.label}".` });
-    } catch {
-      setTags((prev) => prev.filter((t) => t.id !== tag.id));
-      setBanner({ type: "ok", text: `Removed "${tag.label}" locally.` });
+      setTags((prev) => normalizeTags(prev).filter((t) => t.id !== tag.id));
+      setBanner({ type: "ok", text: `Removed fund tag "${tag.label}".` });
+    } catch (err: unknown) {
+      const msg =
+        err instanceof Error ? err.message : "Failed to delete fund tag";
+      setBanner({ type: "err", text: msg });
     }
   };
 
@@ -239,18 +341,26 @@ export default function FundTagsManagerPage() {
 
       {banner && (
         <div
-          className={`px-4 py-2.5 rounded-lg text-xs font-medium flex items-center gap-2 ${
+          className={`px-4 py-2.5 rounded-lg text-xs font-medium flex items-center justify-between ${
             banner.type === "ok"
               ? "bg-[#DCFCE7] text-[#15803D]"
               : "bg-[#FEE2E2] text-[#B91C1C]"
           }`}
         >
-          {banner.type === "ok" ? (
-            <CheckCircle2 className="h-4 w-4" />
-          ) : (
-            <AlertCircle className="h-4 w-4" />
-          )}
-          <span>{banner.text}</span>
+          <div className="flex items-center gap-2">
+            {banner.type === "ok" ? (
+              <CheckCircle2 className="h-4 w-4 shrink-0" />
+            ) : (
+              <AlertCircle className="h-4 w-4 shrink-0" />
+            )}
+            <span>{banner.text}</span>
+          </div>
+          <button
+            onClick={() => setBanner(null)}
+            className="text-xs underline ml-4"
+          >
+            Dismiss
+          </button>
         </div>
       )}
 
@@ -283,7 +393,7 @@ export default function FundTagsManagerPage() {
                     <div className="flex items-center gap-2">
                       <span
                         className="h-2.5 w-2.5 rounded-full shrink-0"
-                        style={{ backgroundColor: tag.badgeColor }}
+                        style={{ backgroundColor: tag.badgeColor || "#14532D" }}
                       />
                       <span className="font-bold text-slate-900">
                         {tag.label}
@@ -292,10 +402,9 @@ export default function FundTagsManagerPage() {
                         {tag.code}
                       </span>
                       {tag.isSystemLocked && (
-                        <Lock
-                          className="h-3 w-3 text-slate-400"
-                          title="Core system tag"
-                        />
+                        <span title="Core system tag">
+                          <Lock className="h-3 w-3 text-slate-400" />
+                        </span>
                       )}
                     </div>
                   </td>
@@ -334,6 +443,7 @@ export default function FundTagsManagerPage() {
                   </td>
                   <td className="py-2.5 px-3 text-right whitespace-nowrap space-x-1.5">
                     <button
+                      type="button"
                       onClick={() => openEdit(tag)}
                       className="inline-flex items-center gap-1 px-2 py-1 rounded border border-[#E2E8F0] hover:bg-slate-50 text-slate-700 font-medium"
                     >
@@ -341,6 +451,7 @@ export default function FundTagsManagerPage() {
                     </button>
                     {!tag.isSystemLocked && (
                       <button
+                        type="button"
                         onClick={() => handleDelete(tag)}
                         className="inline-flex items-center gap-1 px-2 py-1 rounded border border-red-200 bg-[#FEE2E2] text-[#B91C1C] font-medium"
                       >
@@ -364,6 +475,7 @@ export default function FundTagsManagerPage() {
                 {editing ? `Edit Fund Tag: ${editing.code}` : "Create Fund Tag"}
               </h3>
               <button
+                type="button"
                 onClick={() => setModalOpen(false)}
                 className="text-slate-400 hover:text-slate-700"
               >
